@@ -1,0 +1,784 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:math';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:image/image.dart' as img;
+import 'package:image_picker/image_picker.dart';
+import 'package:camera/camera.dart';
+import 'package:tflite_v2/tflite_v2.dart';
+
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  try {
+    final cameras = await availableCameras();
+    final firstCamera = cameras.first;
+    runApp(App(camera: firstCamera));
+  } catch (e) {
+    print('Camera error: $e');
+    runApp(App(camera: null));
+  }
+}
+
+const String mobile = "MobileNet";
+const String ssd = "SSD MobileNet";
+const String yolo = "Tiny YOLOv2";
+const String deeplab = "DeepLab";
+const String posenet = "PoseNet";
+
+class App extends StatelessWidget {
+  final CameraDescription? camera;
+  
+  const App({super.key, required this.camera});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'AI Vision Detector',
+      theme: ThemeData(
+        primarySwatch: Colors.deepPurple,
+        visualDensity: VisualDensity.adaptivePlatformDensity,
+        fontFamily: 'Poppins',
+      ),
+      home: MyApp(camera: camera),
+    );
+  }
+}
+
+class MyApp extends StatefulWidget {
+  final CameraDescription? camera;
+  
+  const MyApp({super.key, required this.camera, required List cameras});
+
+  @override
+  _MyAppState createState() => _MyAppState();
+}
+
+class _MyAppState extends State<MyApp> with SingleTickerProviderStateMixin {
+  File? _image;
+  List<dynamic>? _recognitions;
+  String _model = yolo;
+  double? _imageHeight;
+  double? _imageWidth;
+  bool _busy = false;
+  int _objectCount = 0;
+  CameraController? _cameraController;
+  bool _isCameraReady = false;
+  bool _isCapturing = false;
+  bool _modelLoaded = false;
+  late AnimationController _animationController;
+  Map<String, int> _objectCounts = {};
+
+  @override
+  void initState() {
+    super.initState();
+    
+    _animationController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 300),
+    );
+    
+    _initCamera();
+    _loadModel();
+  }
+
+  Future<void> _initCamera() async {
+    if (widget.camera == null) {
+      print('No camera available');
+      return;
+    }
+
+    _cameraController = CameraController(
+      widget.camera!,
+      ResolutionPreset.medium,
+    );
+
+    try {
+      await _cameraController!.initialize();
+      setState(() {
+        _isCameraReady = true;
+      });
+    } on CameraException catch (e) {
+      print('Camera error: $e');
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Camera error: ${e.description}'),
+          backgroundColor: Colors.red,
+        ),
+      );
+    }
+  }
+
+  Future<void> _loadModel() async {
+    setState(() {
+      _busy = true;
+    });
+
+    try {
+      await Tflite.close();
+      String? res = await Tflite.loadModel(
+            model: "assets/detect.tflite",
+            labels: "assets/labelmap.txt",
+          );
+      // switch (_model) {
+      //   case yolo:
+      //     res = await Tflite.loadModel(
+      //       model: "assets/yolov2_tiny.tflite",
+      //       labels: "assets/yolov2_tiny.txt",
+      //     );
+      //     break;
+      //   case ssd:
+      //     res = await Tflite.loadModel(
+      //       model: "assets/detect.tflite",
+      //       labels: "assets/labelmap.txt",
+      //     );
+      //     break;
+      //   case deeplab:
+      //     res = await Tflite.loadModel(
+      //       model: "assets/deeplabv3_257_mv_gpu.tflite",
+      //       labels: "assets/deeplabv3_257_mv_gpu.txt",
+      //     );
+      //     break;
+      //   case posenet:
+      //     res = await Tflite.loadModel(
+      //       model: "assets/posenet_mv1_075_float_from_checkpoints.tflite",
+      //     );
+      //     break;
+      //   default:
+      //     res = await Tflite.loadModel(
+      //       model: "assets/detect.tflite",
+      //       labels: "assets/labelmap.txt",
+      //     );
+      // }
+      print('Model loaded: $res');
+      setState(() {
+        _modelLoaded = true;
+      });
+    } on PlatformException catch (e) {
+      print('Failed to load model: $e');
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Failed to load model: ${e.message}'),
+          backgroundColor: Colors.red,
+        ),
+      );
+    } finally {
+      setState(() {
+        _busy = false;
+      });
+    }
+  }
+
+  Future<void> captureImage() async {
+    if (!_modelLoaded) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Model not loaded yet. Please wait.'),
+          backgroundColor: Colors.orange,
+        ),
+      );
+      return;
+    }
+
+    if (_cameraController == null || !_cameraController!.value.isInitialized || _isCapturing) {
+      return;
+    }
+
+    setState(() {
+      _isCapturing = true;
+    });
+
+    try {
+      _animationController.forward(from: 0);
+      
+      final XFile picture = await _cameraController!.takePicture();
+      final File imageFile = File(picture.path);
+      
+      await predictImage(imageFile);
+    } catch (e) {
+      print('Error capturing image: $e');
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Error capturing image: $e'),
+          backgroundColor: Colors.red,
+        ),
+      );
+    } finally {
+      setState(() {
+        _isCapturing = false;
+      });
+    }
+  }
+
+  Future<void> predictImagePicker() async {
+    if (!_modelLoaded) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Model not loaded yet. Please wait.'),
+          backgroundColor: Colors.orange,
+        ),
+      );
+      return;
+    }
+
+    final XFile? pickedFile = await ImagePicker().pickImage(
+      source: ImageSource.gallery,
+    );
+    if (pickedFile == null) return;
+    
+    setState(() {
+      _busy = true;
+    });
+    
+    await predictImage(File(pickedFile.path));
+  }
+
+  Future<void> predictImage(File image) async {
+    if (image == null) return;
+
+    try {
+      switch (_model) {
+        case yolo:
+          await yolov2Tiny(image);
+          break;
+        case ssd:
+          await ssdMobileNet(image);
+          break;
+        case deeplab:
+          await segmentMobileNet(image);
+          break;
+        case posenet:
+          await poseNet(image);
+          break;
+        default:
+          await recognizeImage(image);
+      }
+
+      final ImageStream stream = FileImage(image).resolve(const ImageConfiguration());
+
+      stream.addListener(ImageStreamListener((ImageInfo info, bool _) {
+        setState(() {
+          _imageHeight = info.image.height.toDouble();
+          _imageWidth = info.image.width.toDouble();
+        });
+      }));
+
+      setState(() {
+        _image = image;
+        _busy = false;
+      });
+    } catch (e) {
+      print('Error predicting image: $e');
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Error processing image: $e'),
+          backgroundColor: Colors.red,
+        ),
+      );
+      setState(() {
+        _busy = false;
+      });
+    }
+  }
+
+  Future<void> recognizeImage(File image) async {
+    int startTime = DateTime.now().millisecondsSinceEpoch;
+    var recognitions = await Tflite.runModelOnImage(
+      path: image.path,
+      numResults: 6,
+      threshold: 0.05,
+      imageMean: 127.5,
+      imageStd: 127.5,
+    );
+    
+    _updateCounts(recognitions);
+    setState(() {
+      _recognitions = recognitions;
+    });
+    
+    int endTime = DateTime.now().millisecondsSinceEpoch;
+    print("Inference took ${endTime - startTime}ms");
+  }
+
+  Future<void> yolov2Tiny(File image) async {
+    int startTime = DateTime.now().millisecondsSinceEpoch;
+    var recognitions = await Tflite.detectObjectOnImage(
+      path: image.path,
+      model: "YOLO",
+      threshold: 0.3,
+      imageMean: 0.0,
+      imageStd: 255.0,
+      numResultsPerClass: 1,
+    );
+    
+    _updateCounts(recognitions);
+    setState(() {
+      _recognitions = recognitions;
+    });
+    
+    int endTime = DateTime.now().millisecondsSinceEpoch;
+    print("Inference took ${endTime - startTime}ms");
+  }
+
+  Future<void> ssdMobileNet(File image) async {
+    int startTime = DateTime.now().millisecondsSinceEpoch;
+    var recognitions = await Tflite.detectObjectOnImage(
+      path: image.path,
+      numResultsPerClass: 1,
+    );
+    
+    _updateCounts(recognitions);
+    setState(() {
+      _recognitions = recognitions;
+    });
+    
+    int endTime = DateTime.now().millisecondsSinceEpoch;
+    print("Inference took ${endTime - startTime}ms");
+  }
+
+  Future<void> segmentMobileNet(File image) async {
+    int startTime = DateTime.now().millisecondsSinceEpoch;
+    var recognitions = await Tflite.runSegmentationOnImage(
+      path: image.path,
+      imageMean: 127.5,
+      imageStd: 127.5,
+    );
+
+    setState(() {
+      _recognitions = recognitions;
+    });
+    
+    int endTime = DateTime.now().millisecondsSinceEpoch;
+    print("Inference took ${endTime - startTime}ms");
+  }
+
+  Future<void> poseNet(File image) async {
+    int startTime = DateTime.now().millisecondsSinceEpoch;
+    var recognitions = await Tflite.runPoseNetOnImage(
+      path: image.path,
+      numResults: 2,
+    );
+
+    setState(() {
+      _recognitions = recognitions;
+    });
+    
+    int endTime = DateTime.now().millisecondsSinceEpoch;
+    print("Inference took ${endTime - startTime}ms");
+  }
+
+  void _updateCounts(List<dynamic>? recognitions) {
+    if (recognitions == null) return;
+    
+    Map<String, int> counts = {};
+    int total = 0;
+    
+    for (var rec in recognitions) {
+      final recognition = rec as Map<String, dynamic>;
+      String label = recognition["detectedClass"] ?? "Unknown";
+      
+      if (counts.containsKey(label)) {
+        counts[label] = counts[label]! + 1;
+      } else {
+        counts[label] = 1;
+      }
+      
+      total++;
+    }
+    
+    setState(() {
+      _objectCount = total;
+      _objectCounts = counts;
+    });
+  }
+
+  void onSelect(String model) async {
+    setState(() {
+      _busy = true;
+      _model = model;
+      _recognitions = null;
+      _objectCount = 0;
+      _objectCounts = {};
+      _modelLoaded = false;
+    });
+    
+    await _loadModel();
+
+    if (_image != null) {
+      predictImage(_image!);
+    } else {
+      setState(() {
+        _busy = false;
+      });
+    }
+  }
+
+  List<Widget> renderBoxes(Size screen) {
+    if (_recognitions == null) return [];
+    if (_imageHeight == null || _imageWidth == null) return [];
+
+    double factorX = screen.width;
+    double factorY = _imageHeight! / _imageWidth! * screen.width;
+    
+    List<Color> boxColors = [
+      Colors.blue,
+      Colors.green,
+      Colors.orange,
+      Colors.purple,
+      Colors.red,
+      Colors.teal,
+    ];
+    
+    return _recognitions!.map<Widget>((re) {
+      final recognition = re as Map<String, dynamic>;
+      Color color = boxColors[recognition["detectedClass"]!.hashCode % boxColors.length ?? 0];
+      
+      return Positioned(
+        left: recognition["rect"]["x"] * factorX,
+        top: recognition["rect"]["y"] * factorY,
+        width: recognition["rect"]["w"] * factorX,
+        height: recognition["h"] != null ? recognition["h"] * factorY : recognition["rect"]["h"] * factorY,
+        child: Container(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(8.0),
+            border: Border.all(
+              color: color,
+              width: 2,
+            ),
+          ),
+          child: Stack(
+            children: [
+              Positioned(
+                top: 0,
+                left: 0,
+                child: Container(
+                  padding: EdgeInsets.all(4),
+                  color: color.withOpacity(0.7),
+                  child: Text(
+                    "${recognition["detectedClass"]} ${(recognition["confidenceInClass"] * 100).toStringAsFixed(0)}%",
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 10.0,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }).toList();
+  }
+
+  List<Widget> renderKeypoints(Size screen) {
+    if (_recognitions == null) return [];
+    if (_imageHeight == null || _imageWidth == null) return [];
+
+    double factorX = screen.width;
+    double factorY = _imageHeight! / _imageWidth! * screen.width;
+
+    var lists = <Widget>[];
+    _recognitions!.forEach((re) {
+      final recognition = re as Map<String, dynamic>;
+      var color = Color((Random().nextDouble() * 0xFFFFFF).toInt() << 0).withOpacity(1.0);
+      
+      var list = (recognition["keypoints"] as Map<String, dynamic>).values.map<Widget>((k) {
+        final keypoint = k as Map<String, dynamic>;
+        return Positioned(
+          left: keypoint["x"] * factorX - 6,
+          top: keypoint["y"] * factorY - 6,
+          child: Container(
+            width: 12,
+            height: 12,
+            decoration: BoxDecoration(
+              color: color,
+              shape: BoxShape.circle,
+            ),
+          ),
+        );
+      }).toList();
+
+      lists.addAll(list);
+    });
+
+    return lists;
+  }
+
+  Widget _buildCameraPreview() {
+    if (_cameraController == null || !_isCameraReady) {
+      return Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            // CircularProgressIndicator(),
+            SizedBox(height: 16),
+            Text('Initializing camera...', style: TextStyle(color: Colors.white)),
+          ],
+        ),
+      );
+    }
+    
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(16),
+      child: AspectRatio(
+        aspectRatio: _cameraController!.value.aspectRatio,
+        child: CameraPreview(_cameraController!),
+      ),
+    );
+  }
+
+  Widget _buildObjectCounts() {
+    if (_objectCounts.isEmpty) {
+      return SizedBox();
+    }
+    
+    return Container(
+      padding: EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Colors.black.withOpacity(0.6),
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            "Detected Objects: $_objectCount",
+            style: TextStyle(
+              color: Colors.white,
+              fontWeight: FontWeight.bold,
+              fontSize: 16,
+            ),
+          ),
+          SizedBox(height: 8),
+          ..._objectCounts.entries.map((entry) => 
+            Padding(
+              padding: EdgeInsets.symmetric(vertical: 2),
+              child: Row(
+                children: [
+                  Text(
+                    "${entry.key}: ",
+                    style: TextStyle(color: Colors.white70),
+                  ),
+                  Text(
+                    "${entry.value}",
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ],
+              ),
+            )
+          ).toList(),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    Size size = MediaQuery.of(context).size;
+    List<Widget> stackChildren = [];
+
+    if (_image == null) {
+      // Camera view
+      stackChildren.add(Positioned.fill(
+        child: Container(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [Color(0xFF6A11CB), Color(0xFF2575FC)],
+            ),
+          ),
+          child: Column(
+            children: [
+              Expanded(
+                child: Padding(
+                  padding: EdgeInsets.all(16),
+                  child: _buildCameraPreview(),
+                ),
+              ),
+              Padding(
+                padding: EdgeInsets.all(16),
+                child: _buildObjectCounts(),
+              ),
+            ],
+          ),
+        ),
+      ));
+    } else {
+      // Image with detection results
+      if (_model == deeplab && _recognitions != null) {
+        stackChildren.add(Positioned.fill(
+          child: _image == null
+              ? Center(child: Text('No image selected.', style: TextStyle(color: Colors.white)))
+              : Stack(
+                  children: [
+                    Image.file(_image!, fit: BoxFit.cover),
+                    if (_recognitions is Uint8List)
+                      Opacity(
+                        opacity: 0.5,
+                        child: Image.memory(
+                          _recognitions as Uint8List,
+                          fit: BoxFit.cover,
+                        ),
+                      ),
+                  ],
+                ),
+        ));
+      } else {
+        stackChildren.add(Positioned.fill(
+          child: _image == null 
+              ? Center(child: Text('No image selected.', style: TextStyle(color: Colors.white)))
+              : Stack(
+                  children: [
+                    Image.file(_image!, fit: BoxFit.cover),
+                    ...renderBoxes(size),
+                    ...renderKeypoints(size),
+                  ],
+                ),
+        ));
+      }
+      
+      // Object counts overlay
+      stackChildren.add(Positioned(
+        top: 80,
+        right: 16,
+        child: _buildObjectCounts(),
+      ));
+    }
+
+    if (_busy) {
+      stackChildren.add(const Opacity(
+        opacity: 0.7,
+        child: ModalBarrier(dismissible: false, color: Colors.black),
+      ));
+      stackChildren.add(const Center(child: CircularProgressIndicator(valueColor: AlwaysStoppedAnimation(Colors.white))));
+    }
+
+    return Scaffold(
+      backgroundColor: Colors.transparent,
+      appBar: AppBar(
+        title: Text('AI Vision Detector', style: TextStyle(fontWeight: FontWeight.bold)),
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        actions: <Widget>[
+          PopupMenuButton<String>(
+            onSelected: onSelect,
+            icon: Icon(Icons.model_training, color: Colors.white),
+            itemBuilder: (context) {
+              return [
+                PopupMenuItem<String>(
+                  value: mobile,
+                  child: Row(
+                    children: [
+                      Icon(Icons.category, color: Colors.deepPurple),
+                      SizedBox(width: 8),
+                      Text(mobile),
+                    ],
+                  ),
+                ),
+                PopupMenuItem<String>(
+                  value: ssd,
+                  child: Row(
+                    children: [
+                      Icon(Icons.view_in_ar, color: Colors.blue),
+                      SizedBox(width: 8),
+                      Text(ssd),
+                    ],
+                  ),
+                ),
+                PopupMenuItem<String>(
+                  value: yolo,
+                  child: Row(
+                    children: [
+                      Icon(Icons.view_in_ar, color: Colors.green),
+                      SizedBox(width: 8),
+                      Text(yolo),
+                    ],
+                  ),
+                ),
+                PopupMenuItem<String>(
+                  value: deeplab,
+                  child: Row(
+                    children: [
+                      Icon(Icons.auto_awesome_mosaic, color: Colors.orange),
+                      SizedBox(width: 8),
+                      Text(deeplab),
+                    ],
+                  ),
+                ),
+                PopupMenuItem<String>(
+                  value: posenet,
+                  child: Row(
+                    children: [
+                      Icon(Icons.accessibility, color: Colors.red),
+                      SizedBox(width: 8),
+                      Text(posenet),
+                    ],
+                  ),
+                )
+              ];
+            },
+          )
+        ],
+      ),
+      body: Stack(
+        children: stackChildren,
+      ),
+      floatingActionButtonLocation: FloatingActionButtonLocation.centerFloat,
+      floatingActionButton: _image == null 
+          ? FloatingActionButton(
+              onPressed: _modelLoaded ? captureImage : null,
+              backgroundColor: _modelLoaded ? Colors.white : Colors.grey,
+              child: AnimatedBuilder(
+                animation: _animationController,
+                builder: (context, child) {
+                  return Transform.scale(
+                    scale: 1.0 - (_animationController.value * 0.2),
+                    child: child,
+                  );
+                },
+                child: Icon(Icons.camera_alt, color: Colors.blue),
+              ),
+            )
+          : Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                FloatingActionButton.extended(
+                  onPressed: () {
+                    setState(() {
+                      _image = null;
+                      _recognitions = null;
+                      _objectCount = 0;
+                      _objectCounts = {};
+                    });
+                  },
+                  icon: Icon(Icons.camera),
+                  label: Text("Retake"),
+                  backgroundColor: Colors.white,
+                  foregroundColor: Colors.blue,
+                ),
+                SizedBox(width: 20),
+                FloatingActionButton.extended(
+                  onPressed: predictImagePicker,
+                  icon: Icon(Icons.photo_library),
+                  label: Text("Gallery"),
+                  backgroundColor: Colors.white,
+                  foregroundColor: Colors.purple,
+                ),
+              ],
+            ),
+    );
+  }
+
+  @override
+  void dispose() {
+    _animationController.dispose();
+    _cameraController?.dispose();
+    Tflite.close();
+    super.dispose();
+  }
+}
